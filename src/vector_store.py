@@ -1,88 +1,80 @@
-"""In-memory векторне сховище на основі numpy для семантичного пошуку."""
-
-import numpy as np
-
+import chromadb
 from schemas import DocumentChunk
 
 
 class VectorStore:
-    """
-    Простий векторний індекс на основі numpy.
-
-    Зберігає ембединги та фрагменти в пам'яті сесії,
-    виконує cosine similarity пошук без зовнішніх залежностей.
-    """
-
     def __init__(self) -> None:
-        self._chunks: list[DocumentChunk] = []
-        self._matrix: np.ndarray | None = None  # форма: (N, 768)
+        self.client = chromadb.PersistentClient(path="chroma_db")
+        self.collection = self.client.get_or_create_collection(
+            name="pdf_documents", metadata={"hnsw:space": "cosine"}
+        )
 
     def add(self, chunks: list[DocumentChunk]) -> None:
-        """
-        Додає список фрагментів з ембедингами до індексу.
-
-        Args:
-            chunks: Фрагменти з заповненим полем embedding.
-        """
         if not chunks:
             return
 
-        self._chunks.extend(chunks)
-        new_vectors = np.array(
-            [c.embedding for c in chunks], dtype=np.float32
+        ids = [
+            f"{chunk.source_file}_{chunk.page_number}_{index}"
+            for index, chunk in enumerate(chunks)
+        ]
+        documents = [chunk.text for chunk in chunks]
+        embeddings = [chunk.embedding for chunk in chunks]
+        metadatas = [
+            {"source": chunk.source_file, "page": chunk.page_number} for chunk in chunks
+        ]
+
+        self.collection.add(
+            ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas
         )
 
-        if self._matrix is None:
-            self._matrix = new_vectors
-        else:
-            self._matrix = np.vstack([self._matrix, new_vectors])
+    def delete_file(self, file_name: str) -> None:
+        self.collection.delete(where={"source": file_name})
 
     def search(
-        self, query_embedding: list[float], top_k: int = 4
+        self,
+        query_embedding: list[float],
+        top_k: int = 4,
+        include_files: list[str] | None = None,
     ) -> list[DocumentChunk]:
-        """
-        Знаходить top_k найбільш схожих фрагментів за cosine similarity.
 
-        Cosine similarity = dot product нормованих векторів.
-        Значення 1.0 = ідентичні вектори, 0.0 = перпендикулярні.
+        where_filter = None
+        if include_files:
+            if len(include_files) == 1:
+                where_filter = {"source": include_files[0]}
+            else:
+                where_filter = {"source": {"$in": include_files}}
 
-        Args:
-            query_embedding: Вектор запиту (768 вимірів).
-            top_k: Кількість результатів для повернення.
+        results = self.collection.query(
+            query_embeddings=[query_embedding], n_results=top_k, where=where_filter
+        )
 
-        Returns:
-            Список фрагментів відсортованих за релевантністю (спадання).
-        """
-        if self._matrix is None or not self._chunks:
-            return []
-
-        q = np.array(query_embedding, dtype=np.float32)
-
-        row_norms = np.linalg.norm(self._matrix, axis=1, keepdims=True)
-        normed_matrix = self._matrix / (row_norms + 1e-8)
-
-        q_norm = q / (np.linalg.norm(q) + 1e-8)
-        scores = normed_matrix @ q_norm  # (N,)
-
-        top_indices = np.argsort(scores)[::-1][:top_k]
-        return [self._chunks[i] for i in top_indices]
+        chunks: list[DocumentChunk] = []
+        if results["documents"]:
+            for text, meta in zip(results["documents"][0], results["metadatas"][0]):
+                chunks.append(
+                    DocumentChunk(
+                        text=text,
+                        page_number=meta["page"],
+                        source_file=meta["source"],
+                    )
+                )
+        return chunks
 
     def clear(self) -> None:
-        """Очищає весь індекс."""
-        self._chunks = []
-        self._matrix = None
-
-    @property
-    def is_empty(self) -> bool:
-        """Повертає True якщо індекс порожній."""
-        return self._matrix is None
-
-    @property
-    def chunk_count(self) -> int:
-        """Кількість фрагментів в індексі."""
-        return len(self._chunks)
+        self.client.delete_collection("pdf_documents")
+        self.collection = self.client.get_or_create_collection(
+            name="pdf_documents", metadata={"hnsw:space": "cosine"}
+        )
 
     @property
     def source_files(self) -> list[str]:
-        """Унікальні назви завантажених файлів."""
-        return list({c.source_file for c in self._chunks})
+        results = self.collection.get(include=["metadatas"])
+        if not results["metadatas"]:
+            return []
+
+        sources = {m["source"] for m in results["metadatas"] if "source" in m}
+        return sorted(list(sources))
+
+    @property
+    def is_empty(self) -> bool:
+        return self.collection.count() == 0

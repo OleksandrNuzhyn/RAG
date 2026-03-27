@@ -1,7 +1,17 @@
 [project]
 name = "pr4"
 version = "0.1.0"
-description = "Add your description here"
+description = "RAG system for PDF documents"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "chromadb>=1.5.5",
+    "google-genai>=1.68.0",
+    "numpy>=2.4.3",
+    "pydantic>=2.12.5",
+    "pymupdf>=1.27.2.2",
+    "pymupdf4llm>=1.27.2.2",
+    "python-dotenv>=1.2.2",
+    "streamlit>=1.55.0",
+    "tqdm>=4.67.3",
+]

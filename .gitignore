@@ -1,10 +1,7 @@
-# Python-generated files
+chroma_db/
+.env
 __pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
+*.pyc
+.venv/
+.streamlit/
+*.docx

@@ -1,255 +1,188 @@
-import os
-import tempfile
-from pathlib import Path
-
 import streamlit as st
 
-from core import ask_gemini, get_embedding
+from core import get_embeddings, ask_gemini
 from pdf_loader import load_pdf
-from schemas import RAGResponse, SearchQuery
 from vector_store import VectorStore
 
 
 def init_session_state() -> None:
-    """Ініціалізує змінні стану сесії при першому запуску."""
     if "vector_store" not in st.session_state:
         st.session_state.vector_store = VectorStore()
-    if "loaded_files" not in st.session_state:
-        st.session_state.loaded_files: dict[str, dict] = {}
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
+    if "top_k" not in st.session_state:
+        st.session_state.top_k = 4
 
 
 def render_sidebar() -> None:
     with st.sidebar:
-        st.title("📚 PDF Search")
-        st.caption("Семантичний пошуковик у документах")
+        st.title("Центр керування")
         st.divider()
 
         store: VectorStore = st.session_state.vector_store
 
-        col1, col2 = st.columns(2)
-        col1.metric("Фрагментів", store.chunk_count)
-        col2.metric("Файлів", len(st.session_state.loaded_files))
+        st.session_state.top_k = st.slider(
+            "Кількість найближчих фрагментів",
+            min_value=1,
+            max_value=10,
+            value=st.session_state.top_k,
+        )
 
-        if store.source_files:
-            st.markdown("**Завантажені файли:**")
-            for fname in store.source_files:
-                st.markdown(f"📄 {fname}")
+        available_files = store.source_files
+        st.session_state.selected_files = st.multiselect(
+            "Джерела знань при пошуку:",
+            options=available_files,
+            default=available_files,
+            placeholder="Оберіть файли...",
+        )
+        st.caption(f"Всього документів: {len(available_files)}")
 
         st.divider()
 
-        if st.button("🗑️ Очистити індекс", use_container_width=True):
+        if st.button("Повне очищення бази", type="secondary", use_container_width=True):
             store.clear()
-            st.session_state.loaded_files = {}
-            st.success("Індекс очищено!")
+            st.session_state.chat_history = []
+            st.success("Базу очищено")
             st.rerun()
-
-        st.divider()
-
-        api_key = os.environ.get("GEMINI_API_KEY", "")
-        if api_key:
-            st.success("✅ API ключ знайдено")
-        else:
-            st.error("❌ GEMINI_API_KEY не знайдено у .env")
 
 
 def tab_documents() -> None:
-    """Вкладка завантаження та індексування PDF-документів."""
-    st.header("📄 Завантаження документів")
+    store: VectorStore = st.session_state.vector_store
 
     uploaded_files = st.file_uploader(
-        "Оберіть PDF файли",
-        type=["pdf"],
-        accept_multiple_files=True,
-        help="Можна завантажити декілька файлів одночасно",
+        "Оберіть нові PDF файли", type=["pdf"], accept_multiple_files=True
     )
 
-    if not uploaded_files:
-        st.info("👆 Завантажте PDF-файли щоб розпочати роботу")
-        return
+    if "just_added" not in st.session_state:
+        st.session_state.just_added = set()
 
-    store: VectorStore = st.session_state.vector_store
-
-    for uploaded_file in uploaded_files:
-        # Пропустити вже проіндексовані файли
-        if uploaded_file.name in st.session_state.loaded_files:
-            st.success(f"✅ **{uploaded_file.name}** вже є в індексі")
-            continue
-
-        st.markdown(f"### 📄 {uploaded_file.name}")
-
-        # Зберегти у тимчасовий файл (pymupdf4llm потребує шлях)
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-            tmp.write(uploaded_file.read())
-            tmp_path = tmp.name
-
-        try:
-            with st.spinner("Читання PDF..."):
-                chunks, stats = load_pdf(tmp_path, display_name=uploaded_file.name)
-
-            if not chunks:
-                st.warning(
-                    "⚠️ Не вдалося витягти текст. "
-                    "Можливо, це сканований PDF (лише зображення)."
-                )
+    if uploaded_files:
+        for file in uploaded_files:
+            if file.name in store.source_files:
+                if file.name not in st.session_state.just_added:
+                    st.info(f"Файл '{file.name}' вже є у базі")
                 continue
 
-            # Статистика файлу
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Сторінок", stats.total_pages)
-            col2.metric("Фрагментів", stats.total_chunks)
-            col3.metric("Символів", f"{stats.chars_extracted:,}")
+            with st.container():
+                try:
+                    pdf_bytes = file.read()
+                    result = load_pdf(pdf_bytes, file_name=file.name)
 
-            if stats.total_images_ignored > 0:
-                pages_list = list(stats.pages_with_images.keys())
-                st.info(
-                    f"ℹ️ Знайдено **{stats.total_images_ignored}** зображень — "
-                    f"проігноровано (пошук працює лише з текстом). "
-                    f"Сторінки з зображеннями: {pages_list}"
-                )
+                    texts = [c.text for c in result.chunks]
+                    embeddings = get_embeddings(texts, task_type="RETRIEVAL_DOCUMENT")
+                    for chunk, emb in zip(result.chunks, embeddings):
+                        chunk.embedding = emb
+                    store.add(result.chunks)
 
-            # Обчислення ембедингів з прогрес-баром
-            progress_bar = st.progress(0, text="Обчислення ембедингів...")
-
-            try:
-                for i, chunk in enumerate(chunks):
-                    chunk.embedding = get_embedding(chunk.text)
-                    progress_bar.progress(
-                        (i + 1) / len(chunks),
-                        text=f"Ембединги: {i + 1}/{len(chunks)}",
+                    st.success(
+                        f"{file.name}: {result.total_pages} сторінок, {result.total_chunks} фрагментів додано"
                     )
-            except RuntimeError as e:
-                progress_bar.empty()
-                st.error(str(e))
-                continue
 
-            progress_bar.empty()
+                    st.session_state.just_added.add(file.name)
+                except Exception as e:
+                    st.error(f"Помилка {file.name}: {str(e)}")
 
-            store.add(chunks)
-            st.session_state.loaded_files[uploaded_file.name] = stats.model_dump()
-            st.success(f"✅ **{uploaded_file.name}** додано до індексу!")
-
-        except RuntimeError as e:
-            st.error(str(e))
-        finally:
-            Path(tmp_path).unlink(missing_ok=True)
-
-
-def tab_search() -> None:
-    """Вкладка семантичного пошуку та отримання відповідей від Gemini."""
-    st.header("🔍 Семантичний пошук")
-
-    store: VectorStore = st.session_state.vector_store
-
-    if store.is_empty:
-        st.warning("⚠️ Спочатку завантажте PDF-документи на вкладці **Документи**")
-        return
-
-    question = st.text_area(
-        "Задайте питання щодо документів",
-        placeholder="Наприклад: Яка головна тема цього документу?",
-        height=100,
-    )
-
-    col1, col2 = st.columns([3, 1])
-    with col2:
-        top_k = st.slider(
-            "Фрагментів для контексту",
-            min_value=1,
-            max_value=8,
-            value=4,
-            help="Скільки найрелевантніших фрагментів передати Gemini",
-        )
-    with col1:
-        search_clicked = st.button(
-            "🔍 Знайти відповідь",
-            use_container_width=True,
-            type="primary",
-        )
-
-    if not search_clicked:
-        return
-
-    if not question or len(question.strip()) < 3:
-        st.warning("Введіть питання (мінімум 3 символи)")
-        return
-
-    try:
-        query = SearchQuery(question=question.strip(), top_k=top_k)
-    except Exception as e:
-        st.error(f"❌ Невалідний запит: {e}")
-        return
-
-    try:
-        with st.spinner("Пошук релевантних фрагментів..."):
-            query_embedding = get_embedding(query.question)
-            relevant_chunks = store.search(query_embedding, top_k=query.top_k)
-
-        if not relevant_chunks:
-            st.warning("Не знайдено релевантних фрагментів у документах")
-            return
-
-        with st.spinner("Gemini формує відповідь..."):
-            context = [c.model_dump(exclude={"embedding"}) for c in relevant_chunks]
-            response: RAGResponse = ask_gemini(query, context)
-
-    except RuntimeError as e:
-        st.error(str(e))
-        return
-
-    # ── Відображення результату ──────────────────────────────────
     st.divider()
+    if store.source_files:
+        st.subheader("Документи у базі")
+        for filename in store.source_files:
+            col_name, col_del = st.columns([0.85, 0.15])
+            with col_name:
+                st.markdown(f"- **{filename}**")
+            with col_del:
+                if st.button(
+                    "Видалити",
+                    key=f"del_{filename}",
+                    type="secondary",
+                    use_container_width=True,
+                ):
+                    store.delete_file(filename)
+                    st.session_state.just_added.discard(filename)
+                    st.rerun()
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Впевненість", f"{response.confidence:.0%}")
-    col2.metric(
-        "Сторінки",
-        ", ".join(map(str, response.relevant_pages)) if response.relevant_pages else "—",
-    )
-    if response.found_in_documents:
-        col3.success("✅ Знайдено в документах")
-    else:
-        col3.warning("⚠️ Не знайдено в документах")
 
-    if response.found_in_documents:
-        st.success(response.answer)
-    else:
-        st.warning(response.answer)
+def tab_chat() -> None:
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
 
-    with st.expander(f"📑 Знайдені фрагменти ({len(relevant_chunks)})"):
-        for i, chunk in enumerate(relevant_chunks, 1):
-            st.markdown(
-                f"**Фрагмент {i}** · 📄 `{chunk.source_file}` · "
-                f"Сторінка **{chunk.page_number}**"
-            )
-            preview = chunk.text[:600] + ("…" if len(chunk.text) > 600 else "")
-            st.text(preview)
-            if i < len(relevant_chunks):
-                st.divider()
+    for msg in st.session_state.chat_history:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            if "info" in msg:
+                st.markdown(f"***\n{msg['info']}")
 
-    if response.follow_up_questions:
-        with st.expander("💡 Можливі наступні питання"):
-            for q in response.follow_up_questions:
-                st.markdown(f"• {q}")
+    if (
+        st.session_state.chat_history
+        and st.session_state.chat_history[-1]["role"] == "user"
+    ):
+        last_question = st.session_state.chat_history[-1]["content"]
+        with st.chat_message("assistant"):
+            try:
+                with st.spinner("Аналіз..."):
+                    store = st.session_state.vector_store
+                    query_emb = get_embeddings(
+                        [last_question], task_type="RETRIEVAL_QUERY"
+                    )[0]
+                    relevant = store.search(
+                        query_emb,
+                        top_k=st.session_state.top_k,
+                        include_files=st.session_state.selected_files,
+                    )
+
+                    if not relevant:
+                        st.session_state.chat_history.append(
+                            {"role": "assistant", "content": "Інформації не знайдено."}
+                        )
+                        st.rerun()
+
+                    context = [c.model_dump(exclude={"embedding"}) for c in relevant]
+                    resp = ask_gemini(
+                        last_question,
+                        context,
+                        history=st.session_state.chat_history[:-1],
+                    )
+
+                    source_info = []
+                    if resp.found_in_documents and relevant:
+                        files = ", ".join(sorted(set(c.source_file for c in relevant)))
+                        source_info.append(f"Файли: **{files}**")
+                        if resp.relevant_pages:
+                            pages = ", ".join(
+                                map(str, sorted(set(resp.relevant_pages)))
+                            )
+                            source_info.append(f"Сторінки: **{pages}**")
+
+                    info_text = (
+                        "  \n".join(source_info)
+                        if source_info
+                        else "Джерело: Відсутнє у тексті"
+                    )
+
+                    st.session_state.chat_history.append(
+                        {"role": "assistant", "content": resp.answer, "info": info_text}
+                    )
+                    st.rerun()
+            except Exception as e:
+                st.error(f"Помилка: {e}")
+
+    if question := st.chat_input("Задайте питання..."):
+        st.session_state.chat_history.append({"role": "user", "content": question})
+        st.rerun()
 
 
 def main() -> None:
-    """Точка входу Streamlit-застосунку."""
     st.set_page_config(
-        page_title="PDF Semantic Search",
-        page_icon="📚",
-        layout="wide",
+        page_title="RAG AI Assistant", layout="wide", initial_sidebar_state="expanded"
     )
-
     init_session_state()
     render_sidebar()
 
-    tab1, tab2 = st.tabs(["📄 Документи", "🔍 Пошук"])
+    t1, t2 = st.tabs(["Керування документами", "Інтелектуальний чат"])
 
-    with tab1:
+    with t1:
         tab_documents()
-
-    with tab2:
-        tab_search()
+    with t2:
+        tab_chat()
 
 
 if __name__ == "__main__":
